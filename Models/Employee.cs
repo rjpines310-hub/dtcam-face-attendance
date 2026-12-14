@@ -33,4 +33,8 @@ public class Employee
     public string? Email { get; set; }
 
     public string? PasswordHash { get; set; }
+
+    public int FailedLoginCount { get; set; }
+
+    public DateTime? LockoutEndUtc { get; set; }
 }

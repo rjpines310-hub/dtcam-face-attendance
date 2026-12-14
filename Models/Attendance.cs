@@ -18,4 +18,14 @@ public class Attendance
     public int ScheduleId { get; set; }
 
     public Schedule? Schedule { get; set; }
+
+    // Where the check-in was made from (audit trail for geofence decisions).
+    public double? Latitude { get; set; }
+
+    public double? Longitude { get; set; }
+
+    public double? LocationAccuracyMeters { get; set; }
+
+    /// <summary>True when the face check-in passed the liveness challenge.</summary>
+    public bool LivenessVerified { get; set; }
 }

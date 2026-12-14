@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 
 namespace FaceAttendanceSystem.Controllers;
@@ -35,6 +36,7 @@ public class AccountController : Controller
     [HttpPost]
     [AllowAnonymous]
     [ValidateAntiForgeryToken]
+    [EnableRateLimiting(RateLimitPolicies.Login)]
     public async Task<IActionResult> Login(LoginViewModel model, string? returnUrl = null)
     {
         if (!ModelState.IsValid)
@@ -43,14 +45,32 @@ public class AccountController : Controller
             return View(model);
         }
 
-        await EnsureDefaultAdminAsync();
-
+        // No default admin is ever created here; see AdminSeeder.
         var admin = await _context.Admins
             .FirstOrDefaultAsync(a => a.Username == model.Username);
 
+        if (admin != null && LoginLockout.IsLocked(admin.LockoutEndUtc, out var minutesLeft))
+        {
+            ModelState.AddModelError(string.Empty, LoginLockout.LockedMessage(minutesLeft));
+            ViewData["ReturnUrl"] = returnUrl;
+            return View(model);
+        }
+
         if (admin == null || !PasswordHasher.VerifyPassword(model.Password, admin.PasswordHash))
         {
-            ModelState.AddModelError(string.Empty, "Invalid username or password.");
+            var message = "Invalid username or password.";
+            if (admin != null)
+            {
+                var failed = admin.FailedLoginCount;
+                var lockoutEnd = admin.LockoutEndUtc;
+                if (LoginLockout.RegisterFailure(ref failed, ref lockoutEnd))
+                    message = LoginLockout.LockedMessage((int)LoginLockout.LockoutDuration.TotalMinutes);
+                admin.FailedLoginCount = failed;
+                admin.LockoutEndUtc = lockoutEnd;
+                await _context.SaveChangesAsync();
+            }
+
+            ModelState.AddModelError(string.Empty, message);
             ViewData["ReturnUrl"] = returnUrl;
             return View(model);
         }
@@ -61,6 +81,9 @@ public class AccountController : Controller
             ViewData["ReturnUrl"] = returnUrl;
             return View(model);
         }
+
+        admin.FailedLoginCount = 0;
+        admin.LockoutEndUtc = null;
 
         var sessionId = Guid.NewGuid().ToString("N");
         var ipAddress = HttpContext.Connection.RemoteIpAddress?.ToString() ?? string.Empty;
@@ -103,6 +126,13 @@ public class AccountController : Controller
         // Ask for camera + location once per login session. The popup is
         // dismissible, so this is a prompt, not a gate.
         HttpContext.Session.SetString("PromptPermissionsOnLoad", "true");
+
+        // A seeded/default password must be replaced before anything else.
+        if (admin.MustChangePassword)
+        {
+            TempData["Success"] = "Please set a new password before continuing.";
+            return RedirectToAction(nameof(ChangePassword));
+        }
 
         // Land on the dashboard. Previously login redirected to
         // GrantPermissions, which blocked the whole app behind a camera
@@ -159,18 +189,65 @@ public class AccountController : Controller
         return RedirectToAction("Login");
     }
 
-    private async Task EnsureDefaultAdminAsync()
+    [HttpGet]
+    [Authorize]
+    public async Task<IActionResult> ChangePassword()
     {
-        if (!await _context.Admins.AnyAsync())
+        var admin = await GetCurrentAdminAsync();
+        if (admin == null)
+            return RedirectToAction(nameof(Login));
+
+        ViewData["MustChange"] = admin.MustChangePassword;
+        return View(new AdminChangePasswordViewModel());
+    }
+
+    [HttpPost]
+    [Authorize]
+    [ValidateAntiForgeryToken]
+    [EnableRateLimiting(RateLimitPolicies.Login)]
+    public async Task<IActionResult> ChangePassword(AdminChangePasswordViewModel model)
+    {
+        var admin = await GetCurrentAdminAsync();
+        if (admin == null)
+            return RedirectToAction(nameof(Login));
+
+        ViewData["MustChange"] = admin.MustChangePassword;
+
+        if (!ModelState.IsValid)
+            return View(model);
+
+        if (!PasswordHasher.VerifyPassword(model.CurrentPassword, admin.PasswordHash))
         {
-            _context.Admins.Add(new Admin
-            {
-                Username = "admin",
-                PasswordHash = PasswordHasher.HashPassword("admin123"),
-                DisplayName = "Administrator",
-                CreatedAt = DateTime.Now
-            });
-            await _context.SaveChangesAsync();
+            ModelState.AddModelError(nameof(model.CurrentPassword), "Current password is incorrect.");
+            return View(model);
         }
+
+        if (model.NewPassword == model.CurrentPassword)
+        {
+            ModelState.AddModelError(nameof(model.NewPassword), "The new password must be different from the current one.");
+            return View(model);
+        }
+
+        var policyError = PasswordPolicy.Validate(model.NewPassword, admin.Username);
+        if (policyError != null)
+        {
+            ModelState.AddModelError(nameof(model.NewPassword), policyError);
+            return View(model);
+        }
+
+        admin.PasswordHash = PasswordHasher.HashPassword(model.NewPassword);
+        admin.MustChangePassword = false;
+        admin.PasswordChangedAtUtc = DateTime.UtcNow;
+        await _context.SaveChangesAsync();
+
+        TempData["Success"] = "Password changed successfully.";
+        return RedirectToAction("Index", "Home");
+    }
+
+    private async Task<Admin?> GetCurrentAdminAsync()
+    {
+        if (!int.TryParse(User.FindFirst(ClaimTypes.NameIdentifier)?.Value, out var adminId))
+            return null;
+        return await _context.Admins.FindAsync(adminId);
     }
 }

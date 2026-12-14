@@ -10,6 +10,8 @@ public class RecognitionResult
 
     public double Confidence { get; set; }
 
+    public bool LivenessPassed { get; set; }
+
     public string? ErrorMessage { get; set; }
 
     public static RecognitionResult Failed(string message) =>

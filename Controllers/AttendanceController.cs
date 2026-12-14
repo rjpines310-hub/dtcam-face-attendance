@@ -2,9 +2,11 @@ using System.Text.Json;
 using FaceAttendanceSystem.Data;
 using FaceAttendanceSystem.Models;
 using FaceAttendanceSystem.Services;
+using FaceAttendanceSystem.ViewModels;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Rendering;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 
 namespace FaceAttendanceSystem.Controllers;
@@ -14,16 +16,19 @@ public class AttendanceController : Controller
 {
     private readonly ApplicationDbContext _context;
     private readonly AttendanceService _attendanceService;
-    private readonly FaceRecognitionService _faceRecognitionService;
+    private readonly CheckInService _checkInService;
+    private readonly LivenessChallengeService _challengeService;
 
     public AttendanceController(
         ApplicationDbContext context,
         AttendanceService attendanceService,
-        FaceRecognitionService faceRecognitionService)
+        CheckInService checkInService,
+        LivenessChallengeService challengeService)
     {
         _context = context;
         _attendanceService = attendanceService;
-        _faceRecognitionService = faceRecognitionService;
+        _checkInService = checkInService;
+        _challengeService = challengeService;
     }
 
     public async Task<IActionResult> Index()
@@ -55,160 +60,26 @@ public class AttendanceController : Controller
         return View();
     }
 
-    // Webcam-based face recognition check-in (called from attendance.js via fetch).
+    /// <summary>Issues a single-use head-turn challenge for the next kiosk check-in.</summary>
     [HttpPost]
-    public async Task<IActionResult> Recognize([FromBody] RecognizeRequest request)
+    [ValidateAntiForgeryToken]
+    [EnableRateLimiting(RateLimitPolicies.CheckIn)]
+    public IActionResult LivenessChallenge()
     {
-        if (request == null || string.IsNullOrWhiteSpace(request.Image))
-            return Json(new { success = false, message = "No image received." });
-
-        var imageBytes = Convert.FromBase64String(request.Image.Split(',')[1]);
-        var maxBytes = 2 * 1024 * 1024;
-        if (imageBytes.Length > maxBytes)
-            return Json(new { success = false, message = "Image too large." });
-
-        var candidates = await _context.Employees
-            .Where(p => p.IsActive && !string.IsNullOrWhiteSpace(p.FaceEncoding))
-            .ToListAsync();
-
-        var result = await _faceRecognitionService.RecognizeFaceAsync(imageBytes, candidates);
-
-        if (!result.IsRecognized || result.EmployeeId == null)
-        {
-            return Json(new
-            {
-                success = false,
-                message = result.ErrorMessage ?? "Face not recognized. Please try again or use manual check-in."
-            });
-        }
-
-        var employee = await _context.Employees.FindAsync(result.EmployeeId.Value);
-        if (employee == null)
-            return Json(new { success = false, message = "Recognized face not found in system." });
-
-        var schedule = await FindClosestScheduleAsync(employee.Id);
-        if (schedule == null)
-            return Json(new { success = false, message = "No active schedule found for this employee." });
-
-        var now = DateTime.Now;
-        var scheduleEnd = schedule.Date.Date + schedule.EndTime;
-        if (now > scheduleEnd)
-        {
-            return Json(new
-            {
-                success = false,
-                message = "Check-in time has passed. Marked absent."
-            });
-        }
-
-        if (request.Latitude.HasValue && request.Longitude.HasValue)
-        {
-            var locations = await _context.Locations.ToListAsync();
-            var inside = false;
-            Location? matchedLocation = null;
-            double matchedDistance = 0;
-
-            foreach (var loc in locations)
-            {
-                var distance = CalculateDistance(
-                    request.Latitude.Value,
-                    request.Longitude.Value,
-                    loc.Latitude,
-                    loc.Longitude);
-
-                if (distance <= loc.RadiusMeters)
-                {
-                    inside = true;
-                    matchedLocation = loc;
-                    matchedDistance = distance;
-                    break;
-                }
-            }
-
-            if (!inside && locations.Any())
-            {
-                var nearest = locations
-                    .Select(l => new
-                    {
-                        Location = l,
-                        Distance = CalculateDistance(
-                            request.Latitude.Value,
-                            request.Longitude.Value,
-                            l.Latitude,
-                            l.Longitude)
-                    })
-                    .OrderBy(x => x.Distance)
-                    .FirstOrDefault();
-
-                return Json(new
-                {
-                    success = false,
-                    message = $"You are outside the allowed check-in area ({nearest!.Distance:F0)} m from {nearest.Location.Name}, limit {nearest.Location.RadiusMeters} m)."
-                });
-            }
-        }
-
-        var alreadyRecorded = await _context.Attendances.AnyAsync(a =>
-            a.EmployeeId == employee.Id &&
-            a.ScheduleId == schedule.Id);
-
-        if (alreadyRecorded)
-            return Json(new { success = false, message = "Attendance Recorded" });
-
-        var status = _attendanceService.DetermineStatus(
-            now, schedule.StartDateTime, schedule.LateGracePeriodMinutes);
-
-        var attendance = new Attendance
-        {
-            EmployeeId = employee.Id,
-            ScheduleId = schedule.Id,
-            TimeRecorded = now,
-            Status = status,
-            Subject = schedule.Title,
-            ConfidenceScore = (decimal)result.Confidence
-        };
-
-        _context.Attendances.Add(attendance);
-        await _context.SaveChangesAsync();
-
-        await _attendanceService.RecalculateAllEmployeesAsync(_context);
-
-        return Json(new
-        {
-            success = true,
-            employeeId = employee.Id,
-            employeeName = employee.FullName,
-            confidence = result.Confidence,
-            status = status,
-            schedule = schedule.Title,
-            message = $"{employee.FullName} marked as {status} for {schedule.Title}."
-        });
+        var challenge = _challengeService.Issue(HttpContext.Session);
+        return Json(new { challengeId = challenge.Id, direction = challenge.Direction, expiresIn = challenge.ExpiresInSeconds });
     }
 
-    private async Task<Schedule?> FindClosestScheduleAsync(int employeeId)
+    // Kiosk check-in (attendance.js): any active employee may be recognized,
+    // but liveness and the geofence are enforced exactly as in the portal.
+    [HttpPost]
+    [ValidateAntiForgeryToken]
+    [EnableRateLimiting(RateLimitPolicies.CheckIn)]
+    [RequestSizeLimit(40 * 1024 * 1024)]
+    public async Task<IActionResult> Recognize([FromBody] RecognizeRequest request)
     {
-        var now = DateTime.Now;
-        var today = now.Date;
-
-        var assignments = await _context.ScheduleEmployeeAssignments
-            .Include(a => a.Schedule)
-            .Where(a => a.EmployeeId == employeeId && a.Schedule.IsActive)
-            .Select(a => a.Schedule)
-            .Where(s => s.Date.Date == today)
-            .ToListAsync();
-
-        if (!assignments.Any())
-            return null;
-
-        var inProgress = assignments.FirstOrDefault(s => now.TimeOfDay >= s.StartTime && now.TimeOfDay <= s.EndTime);
-        if (inProgress != null)
-            return inProgress;
-
-        var upcoming = assignments.Where(s => s.StartTime > now.TimeOfDay).OrderBy(s => s.StartTime).FirstOrDefault();
-        if (upcoming != null)
-            return upcoming;
-
-        return assignments.Where(s => s.StartTime < now.TimeOfDay).OrderByDescending(s => s.StartTime).FirstOrDefault();
+        var outcome = await _checkInService.ProcessAsync(request, HttpContext.Session, requiredEmployeeId: null);
+        return Json(outcome);
     }
 
     [HttpGet]
@@ -306,25 +177,4 @@ public class AttendanceController : Controller
             "Id",
             "Title");
     }
-
-    private static double CalculateDistance(double lat1, double lon1, double lat2, double lon2)
-    {
-        const double R = 6371000;
-        var dLat = ToRadians(lat2 - lat1);
-        var dLon = ToRadians(lon2 - lon1);
-        var a = Math.Sin(dLat / 2) * Math.Sin(dLat / 2) +
-                Math.Cos(ToRadians(lat1)) * Math.Cos(ToRadians(lat2)) *
-                Math.Sin(dLon / 2) * Math.Sin(dLon / 2);
-        var c = 2 * Math.Atan2(Math.Sqrt(a), Math.Sqrt(1 - a));
-        return R * c;
-    }
-
-    private static double ToRadians(double deg) => deg * Math.PI / 180.0;
-}
-
-public class RecognizeRequest
-{
-    public string? Image { get; set; }
-    public double? Latitude { get; set; }
-    public double? Longitude { get; set; }
 }

@@ -122,8 +122,6 @@
                 </nav>
                 <div class="tower-base"></div>
             </div>
-
-            </div>
         </aside>
 
         <!-- Main Content -->
@@ -164,6 +162,8 @@
                                     <li><a class="dropdown-item" asp-controller="Sessions" asp-action="Index"><i class="bi bi-box-arrow-in-right me-2"></i>Sessions</a></li>
                                     <li><hr class="dropdown-divider" /></li>
                                     <li><a class="dropdown-item" asp-controller="Home" asp-action="Privacy"><i class="bi bi-shield-lock me-2"></i>Privacy</a></li>
+                                    <li><hr class="dropdown-divider" /></li>
+                                    <li><a class="dropdown-item" asp-controller="Account" asp-action="ChangePassword"><i class="bi bi-key me-2"></i>Change Password</a></li>
                                     <li><hr class="dropdown-divider" /></li>
                                     <li>
                                         <form asp-controller="Account" asp-action="Logout" method="post" class="d-inline">
@@ -261,7 +261,8 @@
             const toggler = document.getElementById('sidebarToggler');
             const mobileToggler = document.getElementById('sidebarMobileToggler');
             const backdrop = document.getElementById('adminSidebarBackdrop');
-            if (!sidebar || !mainContent || !toggler) return;
+            // The desktop collapse button is optional; the mobile menu must work without it.
+            if (!sidebar || !mainContent) return;
 
             const STORAGE_KEY = 'adminSidebarCollapsed';
 
@@ -310,7 +311,7 @@
                 }
             }
 
-            toggler.addEventListener('click', handleTogglerClick);
+            if (toggler) toggler.addEventListener('click', handleTogglerClick);
             if (mobileToggler) {
                 mobileToggler.addEventListener('click', handleTogglerClick);
             }
@@ -318,6 +319,13 @@
             if (backdrop) {
                 backdrop.addEventListener('click', closeMobileSidebar);
             }
+
+            // Close the off-canvas menu after picking a page on mobile
+            sidebar.querySelectorAll('.sidebar-link').forEach(function (link) {
+                link.addEventListener('click', function () {
+                    if (isMobile()) closeMobileSidebar();
+                });
+            });
 
             document.addEventListener('keydown', function (e) {
                 if (e.key === 'Escape' && sidebar.classList.contains('show')) {
